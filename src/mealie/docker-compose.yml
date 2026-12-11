@@ -1,0 +1,231 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Mealie recipe manager and
+    # meal planner, packaged
+    # unmodified from the
+    # official hkotel/mealie
+    # Docker Hub image (the
+    # image the upstream
+    # project publishes),
+    # version-pinned to the
+    # v3.32.0 tag for amd64
+    # and arm64 (verified from
+    # the Docker Hub API), not
+    # latest. Mealie is
+    # AGPL-3.0 licensed (see
+    # upstream-LICENSE.txt) and
+    # the Mealie name is a
+    # trademark of its owner
+    # (see the .lang, disclosed
+    # in all 26 languages). One
+    # container, one published
+    # port, no external
+    # database: the embedded
+    # SQLite database, recipe
+    # images and backups live
+    # in the TOS data folder
+    # below.
+    image: hkotel/mealie:v3.32.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # The image declares the
+    # /app/data volume: the
+    # SQLite database (users
+    # and password hashes,
+    # recipes, meal plans),
+    # uploaded recipe images,
+    # backups and the generated
+    # initial admin password
+    # (initial-password.txt,
+    # see below) live there.
+    # Privacy: anyone who can
+    # read this folder can read
+    # the recipes and the
+    # generated password; keep
+    # it private. Deleting the
+    # app data folder deletes
+    # all of it (disclosed in
+    # all 26 languages). An
+    # empty folder is safe:
+    # first start creates the
+    # database (verified live).
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/app/data
+    # Web UI, login and API only
+    # (9000 inside the
+    # container) at
+    # <NAS>:18490. Traffic is
+    # plain unencrypted HTTP;
+    # trusted LAN only, never
+    # expose it to the internet
+    # without a TLS reverse
+    # proxy (see the .lang,
+    # disclosed in all 26
+    # languages). This is the
+    # only published port.
+    ports:
+      - "18490:9000"
+    # Timezone, sign-up closed
+    # (new users are invited by
+    # an administrator), the
+    # embedded SQLite engine
+    # and a loopback proxy
+    # bypass only. No SMTP,
+    # OIDC, LDAP or AI provider
+    # is configured here.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - ALLOW_SIGNUP=false
+      - DB_ENGINE=sqlite
+      - no_proxy=127.0.0.1,localhost
+    # user: "0:0" is DELIBERATE
+    # and required for first
+    # start: the wrapper below
+    # must write the generated
+    # initial password into the
+    # TOS data folder, and the
+    # upstream entrypoint
+    # (/app/run.sh) chowns /app
+    # and then drops privileges
+    # with gosu to the
+    # unprivileged abc user
+    # (uid 911), so the server
+    # itself does not run as
+    # root. This root-start
+    # reason is disclosed in
+    # the .lang in all 26
+    # languages and in the
+    # submission Remarks.
+    user: "0:0"
+    # No credential is packaged
+    # and the upstream fixed
+    # default admin password is
+    # never left in place.
+    # Upstream Mealie v3 seeds
+    # the first admin account
+    # (changeme@example.com)
+    # with a publicly documented
+    # fixed password and offers
+    # no environment override
+    # (verified live: setting
+    # DEFAULT_EMAIL /
+    # DEFAULT_PASSWORD has no
+    # effect). So on first
+    # start this wrapper
+    # generates a random admin
+    # password, saves it in the
+    # TOS data folder as
+    # initial-password.txt
+    # (mode 600), starts the
+    # upstream entrypoint,
+    # waits for the API, logs
+    # in with the fixed default
+    # and immediately changes
+    # the password to the
+    # generated one via the
+    # official API, then
+    # verifies the fixed
+    # default is rejected
+    # (verified live: old
+    # password 401, generated
+    # password 200, also after
+    # restart). If the change
+    # cannot be verified the
+    # wrapper stops the server
+    # and exits so the fixed
+    # default is never left
+    # serving; the next start
+    # retries. If the fixed
+    # default login is already
+    # rejected (password was
+    # already changed), the
+    # generated file is removed
+    # and the server runs
+    # unchanged. Log in as
+    # changeme@example.com with
+    # the password in
+    # initial-password.txt,
+    # then change the email and
+    # password in your profile
+    # (see the .lang, disclosed
+    # in all 26 languages).
+    # Third-party connection
+    # disclosure: Mealie
+    # connects out only when a
+    # user or administrator asks
+    # it to, for example
+    # importing a recipe from a
+    # web page URL the user
+    # pastes (that site, and
+    # video sites for video
+    # imports), or to an SMTP
+    # mail server, an OIDC or
+    # LDAP identity provider, or
+    # an OpenAI-compatible AI
+    # provider an administrator
+    # configures; none of those
+    # is configured here and
+    # nothing is sent until
+    # then. No analytics or
+    # telemetry in this
+    # configuration. This is
+    # disclosed in the .lang in
+    # all 26 languages.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -s /app/data/initial-password.txt ]; then
+          exec /app/run.sh
+        fi
+        mkdir -p /app/data
+        head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n' > /app/data/initial-password.txt
+        chmod 600 /app/data/initial-password.txt
+        pw=$(cat /app/data/initial-password.txt)
+        /app/run.sh &
+        pid=$!
+        trap 'kill $pid 2>/dev/null' TERM INT
+        i=0
+        until curl -fs --noproxy '*' http://127.0.0.1:9000/api/app/about >/dev/null 2>&1; do
+          kill -0 $pid 2>/dev/null || { rm -f /app/data/initial-password.txt; exit 1; }
+          i=$((i+1)); [ $i -gt 60 ] && { kill $pid 2>/dev/null; rm -f /app/data/initial-password.txt; exit 1; }
+          sleep 3
+        done
+        token=$(curl -s --noproxy '*' -X POST -d 'username=changeme@example.com&password=MyPassword' http://127.0.0.1:9000/api/auth/token | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
+        if [ -z "$token" ]; then
+          rm -f /app/data/initial-password.txt
+          wait $pid; exit $?
+        fi
+        code=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' -X PUT -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d "{\"currentPassword\":\"MyPassword\",\"newPassword\":\"$pw\"}" http://127.0.0.1:9000/api/users/password)
+        old=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' -X POST -d 'username=changeme@example.com&password=MyPassword' http://127.0.0.1:9000/api/auth/token)
+        new=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' -X POST -d "username=changeme@example.com&password=$pw" http://127.0.0.1:9000/api/auth/token)
+        if [ "$code" != 200 ] || [ "$old" != 401 ] || [ "$new" != 200 ]; then
+          kill $pid 2>/dev/null; rm -f /app/data/initial-password.txt; exit 1
+        fi
+        wait $pid; exit $?
+    # Healthcheck: the image's
+    # own /app/healthcheck.sh,
+    # which curls
+    # /api/app/about on the web
+    # port and fails unless it
+    # answers (verified live:
+    # exit 0 with the server
+    # up, non-zero exit
+    # against a wrong port).
+    # start_period covers the
+    # first-start database
+    # migration and password
+    # rotation.
+    healthcheck:
+      test: ["CMD", "/app/healthcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+x-app-meta:
+  web:
+    port: 18490
+    protocol: http
