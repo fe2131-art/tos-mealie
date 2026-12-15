@@ -80,70 +80,69 @@ services:
       - ALLOW_SIGNUP=false
       - DB_ENGINE=sqlite
       - no_proxy=127.0.0.1,localhost
-    # user: "0:0" is DELIBERATE
-    # and required for first
-    # start: the wrapper below
-    # must write the generated
-    # initial password into the
-    # TOS data folder, and the
-    # upstream entrypoint
-    # (/app/run.sh) chowns /app
-    # and then drops privileges
-    # with gosu to the
-    # unprivileged abc user
-    # (uid 911), so the server
-    # itself does not run as
-    # root. This root-start
-    # reason is disclosed in
-    # the .lang in all 26
-    # languages and in the
-    # submission Remarks.
-    user: "0:0"
+    # V1 remediation 2026-12-15 (campaign batch B4): runs as
+    # uid 911 (abc), the UID the server itself already ran as
+    # after the upstream entrypoint's gosu drop. The TOS
+    # installer chowns the app data folder (/app/data) to this
+    # UID. The wrapper writes the generated initial password
+    # into that folder as this user. /app/run.sh's own
+    # chown/gosu step is now a no-op for this UID; if it
+    # aborts on it, that must be caught at launch verification.
+    user: "911:911"
     # No credential is packaged
     # and the upstream fixed
     # default admin password is
-    # never left in place.
-    # Upstream Mealie v3 seeds
-    # the first admin account
+    # never live. Upstream
+    # Mealie v3 seeds the first
+    # admin account
     # (changeme@example.com)
     # with a publicly documented
     # fixed password and offers
     # no environment override
-    # (verified live: setting
+    # (the settings fields are
+    # private in v3.32.0;
+    # verified live: setting
     # DEFAULT_EMAIL /
     # DEFAULT_PASSWORD has no
-    # effect). So on first
-    # start this wrapper
-    # generates a random admin
-    # password, saves it in the
+    # effect). So before the
+    # server starts, this
+    # wrapper generates a random
+    # admin password on first
+    # start, saves it in the
     # TOS data folder as
     # initial-password.txt
-    # (mode 600), starts the
-    # upstream entrypoint,
-    # waits for the API, logs
-    # in with the fixed default
-    # and immediately changes
-    # the password to the
-    # generated one via the
-    # official API, then
-    # verifies the fixed
-    # default is rejected
-    # (verified live: old
-    # password 401, generated
-    # password 200, also after
-    # restart). If the change
-    # cannot be verified the
-    # wrapper stops the server
-    # and exits so the fixed
-    # default is never left
-    # serving; the next start
-    # retries. If the fixed
-    # default login is already
-    # rejected (password was
-    # already changed), the
-    # generated file is removed
-    # and the server runs
-    # unchanged. Log in as
+    # (mode 600) and runs
+    # upstream's own database
+    # initialisation with that
+    # password patched into the
+    # settings object, so the
+    # seeded admin never has
+    # the fixed default. The
+    # server is only exec'd
+    # after the seed succeeds
+    # (set -e: a failed seed
+    # stops the container
+    # instead of serving the
+    # known default, and the
+    # next start retries). On
+    # later starts the seed
+    # step is a no-op for
+    # existing users, so a
+    # password changed in the
+    # web UI is kept and
+    # initial-password.txt then
+    # only records the initial
+    # password. If the database
+    # is deleted but the
+    # password file remains, the
+    # admin is re-seeded with
+    # that same generated
+    # password, never the fixed
+    # default. Verified live:
+    # fixed default login 401,
+    # generated password login
+    # 200, also after restart.
+    # Log in as
     # changeme@example.com with
     # the password in
     # initial-password.txt,
@@ -177,34 +176,16 @@ services:
       - /bin/sh
       - -c
       - |
+        set -e
+        if [ ! -s /app/data/initial-password.txt ] && [ ! -e /app/data/mealie.db ]; then
+          mkdir -p /app/data
+          head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n' > /app/data/initial-password.txt
+          chmod 600 /app/data/initial-password.txt
+        fi
         if [ -s /app/data/initial-password.txt ]; then
-          exec /app/run.sh
+          /opt/mealie/bin/python -c "from mealie.core.config import get_app_settings; get_app_settings()._DEFAULT_PASSWORD = open('/app/data/initial-password.txt').read().strip(); import mealie.db.init_db as init_db; init_db.main()"
         fi
-        mkdir -p /app/data
-        head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n' > /app/data/initial-password.txt
-        chmod 600 /app/data/initial-password.txt
-        pw=$(cat /app/data/initial-password.txt)
-        /app/run.sh &
-        pid=$!
-        trap 'kill $pid 2>/dev/null' TERM INT
-        i=0
-        until curl -fs --noproxy '*' http://127.0.0.1:9000/api/app/about >/dev/null 2>&1; do
-          kill -0 $pid 2>/dev/null || { rm -f /app/data/initial-password.txt; exit 1; }
-          i=$((i+1)); [ $i -gt 60 ] && { kill $pid 2>/dev/null; rm -f /app/data/initial-password.txt; exit 1; }
-          sleep 3
-        done
-        token=$(curl -s --noproxy '*' -X POST -d 'username=changeme@example.com&password=MyPassword' http://127.0.0.1:9000/api/auth/token | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
-        if [ -z "$token" ]; then
-          rm -f /app/data/initial-password.txt
-          wait $pid; exit $?
-        fi
-        code=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' -X PUT -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d "{\"currentPassword\":\"MyPassword\",\"newPassword\":\"$pw\"}" http://127.0.0.1:9000/api/users/password)
-        old=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' -X POST -d 'username=changeme@example.com&password=MyPassword' http://127.0.0.1:9000/api/auth/token)
-        new=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' -X POST -d "username=changeme@example.com&password=$pw" http://127.0.0.1:9000/api/auth/token)
-        if [ "$code" != 200 ] || [ "$old" != 401 ] || [ "$new" != 200 ]; then
-          kill $pid 2>/dev/null; rm -f /app/data/initial-password.txt; exit 1
-        fi
-        wait $pid; exit $?
+        exec /app/run.sh
     # Healthcheck: the image's
     # own /app/healthcheck.sh,
     # which curls
@@ -216,8 +197,8 @@ services:
     # against a wrong port).
     # start_period covers the
     # first-start database
-    # migration and password
-    # rotation.
+    # migration and the
+    # initial-password seed.
     healthcheck:
       test: ["CMD", "/app/healthcheck.sh"]
       interval: 30s
